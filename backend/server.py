@@ -3,7 +3,9 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo.errors import DuplicateKeyError
 import os
+import re
 import logging
 from pathlib import Path
 from pydantic import BaseModel, Field
@@ -26,9 +28,9 @@ client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 
 # JWT Configuration
-SECRET_KEY = os.environ.get("JWT_SECRET_KEY")
-if not SECRET_KEY:
-    raise RuntimeError("JWT_SECRET_KEY environment variable is required")
+SECRET_KEY = os.environ.get("JWT_SECRET_KEY", "")
+if len(SECRET_KEY) < 32 or SECRET_KEY == "triplink_secret_key_2025":
+    raise RuntimeError("JWT_SECRET_KEY must be set to a random value of at least 32 characters")
 ALGORITHM = "HS256"
 
 # Security
@@ -220,12 +222,15 @@ async def search_trips(
     query = {"status": "open"}
     
     if origin:
-        query["origin"] = {"$regex": origin, "$options": "i"}
+        query["origin"] = {"$regex": re.escape(origin), "$options": "i"}
     if destination:
-        query["destination"] = {"$regex": destination, "$options": "i"}
+        query["destination"] = {"$regex": re.escape(destination), "$options": "i"}
     if date:
         # Parse date and find trips on that day
-        search_date = datetime.fromisoformat(date)
+        try:
+            search_date = datetime.fromisoformat(date)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid date, expected YYYY-MM-DD")
         start_of_day = search_date.replace(hour=0, minute=0, second=0, microsecond=0)
         end_of_day = search_date.replace(hour=23, minute=59, second=59, microsecond=999999)
         query["departure_time"] = {"$gte": start_of_day, "$lte": end_of_day}
@@ -298,6 +303,10 @@ async def create_booking(booking_data: BookingCreate, current_user: User = Depen
     trip = await db.trips.find_one({"id": booking_data.trip_id})
     if not trip:
         raise HTTPException(status_code=404, detail="Trip not found")
+    if trip.get("status") != "open":
+        raise HTTPException(status_code=400, detail="Trip is not open for booking")
+    if not 1 <= booking_data.seat_number <= trip["seat_capacity"]:
+        raise HTTPException(status_code=400, detail="Invalid seat number")
     
     # Check if seat is available
     existing_booking = await db.bookings.find_one({
@@ -319,13 +328,21 @@ async def create_booking(booking_data: BookingCreate, current_user: User = Depen
         qr_code=qr_code
     )
     
-    await db.bookings.insert_one(booking.dict())
-    
-    # Update available seats
-    await db.trips.update_one(
-        {"id": booking_data.trip_id},
+    seat_taken = await db.trips.update_one(
+        {"id": booking_data.trip_id, "status": "open", "available_seats": {"$gt": 0}},
         {"$inc": {"available_seats": -1}}
     )
+    if seat_taken.modified_count == 0:
+        raise HTTPException(status_code=400, detail="No seats available")
+    
+    try:
+        await db.bookings.insert_one(booking.dict())
+    except DuplicateKeyError:
+        await db.trips.update_one(
+            {"id": booking_data.trip_id},
+            {"$inc": {"available_seats": 1}}
+        )
+        raise HTTPException(status_code=400, detail="Seat is already booked")
     
     return booking
 
@@ -358,10 +375,12 @@ async def cancel_booking(booking_id: str, current_user: User = Depends(get_curre
         raise HTTPException(status_code=400, detail="Booking cannot be cancelled")
     
     # Update booking status
-    await db.bookings.update_one(
-        {"id": booking_id},
+    cancelled = await db.bookings.update_one(
+        {"id": booking_id, "status": "reserved"},
         {"$set": {"status": "cancelled"}}
     )
+    if cancelled.modified_count == 0:
+        raise HTTPException(status_code=400, detail="Booking cannot be cancelled")
     
     # Increase available seats
     await db.trips.update_one(
@@ -414,10 +433,12 @@ async def checkin_passenger(booking_id: str, current_user: User = Depends(get_cu
         raise HTTPException(status_code=403, detail="Not authorized")
     
     # Update booking status
-    await db.bookings.update_one(
-        {"id": booking_id},
+    boarded = await db.bookings.update_one(
+        {"id": booking_id, "status": "reserved"},
         {"$set": {"status": "boarded"}}
     )
+    if boarded.modified_count == 0:
+        raise HTTPException(status_code=400, detail="Only reserved bookings can be checked in")
     
     return {"message": "Passenger checked in successfully"}
 
@@ -426,8 +447,8 @@ app.include_router(api_router)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_credentials=True,
-    allow_origins=["*"],
+    allow_credentials=False,
+    allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -438,6 +459,14 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
+
+@app.on_event("startup")
+async def create_indexes():
+    await db.bookings.create_index(
+        [("trip_id", 1), ("seat_number", 1)],
+        unique=True,
+        partialFilterExpression={"status": "reserved"},
+    )
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
